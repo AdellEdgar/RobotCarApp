@@ -3,8 +3,10 @@ package com.example.myapplication;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothSocket;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -25,7 +27,11 @@ import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.UUID;
 
 /*
  * =====================================================================================
@@ -78,6 +84,11 @@ public class MainActivity extends AppCompatActivity {
     private static final int REQUEST_BLUETOOTH_CONNECT = 777;   // permiso para conectar / leer el nombre
     private static final int REQUEST_BLUETOOTH_SCAN = 778;      // Permiso para buscar dispositivos
 
+    // UUID del perfil SPP (Serial Port Profile): identifica el "tipo de servicio" de los módulos
+    // Bluetooth serie que usan los Arduino (HC-05, HC-06...). Es un valor estándar y fijo:
+    // siempre es este mismo número para conectarse a un módulo serie.
+    private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
+
 
     // =================================================================================
     //  VARIABLES DE LA CLASE
@@ -94,6 +105,7 @@ public class MainActivity extends AppCompatActivity {
     Button connectButton;
     Button disconnectButton;
     TextView statusLabel;      // texto de abajo donde se muestran los mensajes de estado
+    RadioGroup speedGroup;     // selector de velocidad (1, 2 o 3)
 
     // --- Bluetooth ---
     // Representa el Bluetooth físico de ESTE móvil (no el de otros dispositivos).
@@ -111,6 +123,21 @@ public class MainActivity extends AppCompatActivity {
     // Lanzador para mostrar el aviso del sistema "¿Activar el Bluetooth?" y recibir
     // la respuesta del usuario. Se declara aquí y se prepara (registra) en onCreate.
     private ActivityResultLauncher<Intent> enableBtLauncher;
+
+    // Canal de comunicación con el robot. Se crea al conectarse (en connect).
+    private BluetoothSocket btSocket;
+
+    // Flujo para RECIBIR datos del robot (lo que el robot nos envía).
+    private InputStream inputStream;
+
+    // Flujo para ENVIAR datos al robot (las órdenes: "w\n", "s\n"...).
+    private OutputStream outputStream;
+
+    // true mientras el robot se está moviendo (se pone a false al pulsar STOP)
+    private boolean enMovimiento = false;
+
+    // Descripción del último movimiento ("adelante", "izquierda"...), para el mensaje de estado
+    private String ultimoMovimiento = "";
 
 
 
@@ -157,6 +184,8 @@ public class MainActivity extends AppCompatActivity {
         connectButton    = findViewById(R.id.connectButton);
         disconnectButton = findViewById(R.id.disconnectButton);
         statusLabel      = findViewById(R.id.statusLabel);
+        speedGroup       = findViewById(R.id.speedGroup);
+
 
 
 
@@ -230,36 +259,46 @@ public class MainActivity extends AppCompatActivity {
             comprobarBluetooth();   // → paso 1 del recorrido
         });
 
-        // Resto de botones: de momento solo muestran un mensaje.
-        // En los siguientes capítulos enviarán órdenes al robot.
         disconnectButton.setOnClickListener(v -> {
             Log.d(TAG, "disconnectButton pulsado");
-            statusLabel.setText("Disconnect pulsado");
+            disconnect();
         });
 
         forButton.setOnClickListener(v -> {
             Log.d(TAG, "forButton pulsado");
-            statusLabel.setText("Forward pulsado");
+            forward();
         });
 
         backButton.setOnClickListener(v -> {
             Log.d(TAG, "backButton pulsado");
-            statusLabel.setText("Back pulsado");
+            backward();
         });
 
         leftButton.setOnClickListener(v -> {
             Log.d(TAG, "leftButton pulsado");
-            statusLabel.setText("Left pulsado");
+            left();
         });
 
         rightButton.setOnClickListener(v -> {
             Log.d(TAG, "rightButton pulsado");
-            statusLabel.setText("Right pulsado");
+            right();
         });
 
         stopButton.setOnClickListener(v -> {
             Log.d(TAG, "stopButton pulsado");
-            statusLabel.setText("Stop pulsado");
+            stop();
+        });
+
+        // Al cambiar la velocidad en el selector
+        speedGroup.setOnCheckedChangeListener((group, checkedId) -> {
+            String velocidad = getVelocidad();
+            Log.d(TAG, "Velocidad seleccionada: " + velocidad);
+
+            // Solo se envía si el robot está en marcha. Si está parado, enviar la velocidad
+            // lo pondría en movimiento; en ese caso se aplicará al pulsar una dirección.
+            if (enMovimiento && enviar(velocidad)) {
+                statusLabel.setText("Robot: " + ultimoMovimiento + " (velocidad " + velocidad + ")");
+            }
         });
     }
 
@@ -458,11 +497,238 @@ public class MainActivity extends AppCompatActivity {
             } else if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(action)) {
                 // --- Termina la búsqueda: la lista ya está completa ---
                 Log.d(TAG, "Búsqueda terminada: " + deviceList.size() + " dispositivos");
-                statusLabel.setText("Encontrados: " + deviceList.size() + " dispositivos");
+
+                // Si no estamos conectados, que el usuario elija a qué dispositivo conectarse
+                if (btSocket == null || !btSocket.isConnected()) {
+                    mostrarListaDispositivos();
+                }
             }
         }
     };
 
+
+
+    // =================================================================================
+    //  PASO 4 BIS: ELEGIR EL DISPOSITIVO
+    // =================================================================================
+
+    /*
+     * Muestra una ventana con los dispositivos encontrados para que el usuario elija
+     * a cuál conectarse. La llama el receptor cuando termina la búsqueda.
+     *
+     * @SuppressLint: getName() necesita permiso, que ya se comprobó antes de buscar.
+     */
+    @SuppressLint("MissingPermission")
+    private void mostrarListaDispositivos() {
+        // Si no se ha encontrado nada, avisar y terminar
+        if (deviceList.isEmpty()) {
+            statusLabel.setText("No se ha encontrado ningún dispositivo");
+            return;
+        }
+
+        // 1. Preparar los textos de la lista: el nombre de cada dispositivo,
+        //    o su MAC si no tiene nombre
+        String[] nombres = new String[deviceList.size()];
+        for (int i = 0; i < deviceList.size(); i++) {
+            BluetoothDevice device = deviceList.get(i);
+            String nombre = device.getName();
+            if (nombre == null) {
+                nombre = device.getAddress();
+            }
+            nombres[i] = nombre;
+        }
+
+        statusLabel.setText("Encontrados: " + deviceList.size() + " dispositivos");
+
+        // 2. Crear y mostrar la ventana
+        new AlertDialog.Builder(this)
+                .setTitle("Elige un dispositivo")
+                // Al tocar un elemento: "which" es su posición en la lista (0, 1, 2...)
+                .setItems(nombres, (dialog, which) -> {
+                    BluetoothDevice elegido = deviceList.get(which);
+                    Log.d(TAG, "Dispositivo elegido: " + nombres[which]);
+                    connect(elegido);
+                })
+                .setNegativeButton("Cancelar", null)   // null = solo cerrar la ventana
+                .show();
+    }
+
+
+    // =================================================================================
+    //  PASO 5: CONECTARSE AL ROBOT
+    // =================================================================================
+
+    /*
+     * Abre la conexión Bluetooth con el dispositivo recibido (el robot).
+     * Lo llamará el receptor discoveryResult cuando encuentre el robot (Paso 2 del capítulo 6).
+     *
+     * Al conectarse se obtienen dos "flujos":
+     *   outputStream → para ENVIAR datos al robot
+     *   inputStream  → para RECIBIR datos del robot
+     */
+    @SuppressLint("MissingPermission")
+    protected void connect(BluetoothDevice device) {
+        // Parar la búsqueda antes de conectar: si sigue en marcha, la conexión es lenta o falla
+        if (bluetooth.isDiscovering()) {
+            bluetooth.cancelDiscovery();
+        }
+
+        try {
+            // Crear el canal (socket) hacia el robot usando el servicio serie SPP
+            btSocket = device.createRfcommSocketToServiceRecord(SPP_UUID);
+
+            // Conectar. Esta línea se queda esperando hasta conectar o fallar
+            btSocket.connect();
+            Log.d(TAG, "Client connected");
+
+            // Obtener los flujos para recibir y enviar datos
+            inputStream = btSocket.getInputStream();
+            outputStream = btSocket.getOutputStream();
+
+            statusLabel.setText("Conectado con " + device.getName());
+
+        } catch (Exception e) {
+            // No se ha podido conectar (robot apagado, fuera de alcance, ocupado...)
+            Log.e(TAG, "ERROR: connect", e);
+            statusLabel.setText("Error al conectar");
+        }
+    }
+
+
+
+    // =================================================================================
+    //  PASO 6: ENVIAR ÓRDENES AL ROBOT
+    // =================================================================================
+
+    /*
+     * Envía una orden al robot a través del socket Bluetooth.
+     * Recibe la letra o número de la orden ("w", "0"...) y le añade el "\n" del final,
+     * que es lo que el robot usa para saber que la orden ha terminado.
+     */
+    private boolean enviar(String orden) {
+        // Sin conexión no hay outputStream: avisar y no hacer nada
+        if (outputStream == null) {
+            Log.w(TAG, "No conectado: no se puede enviar " + orden);
+            statusLabel.setText("No conectado al robot");
+            return false;
+        }
+
+        try {
+            // El socket envía bytes, no texto: getBytes() convierte "w\n" en bytes
+            byte[] bytes = (orden + "\n").getBytes();
+
+            // Colocar los bytes en el socket
+            outputStream.write(bytes);
+
+            // Forzar el envío inmediato (sin esperar a acumular más datos)
+            outputStream.flush();
+
+            Log.d(TAG, "Enviado: " + orden);
+            return true;
+
+        } catch (IOException e) {
+            // Por ejemplo, si se ha perdido la conexión con el robot
+            Log.e(TAG, "ERROR al enviar " + orden, e);
+            statusLabel.setText("Error al enviar");
+            return false;
+        }
+    }
+
+    /*
+     * Devuelve la velocidad marcada en el selector: "1", "2" o "3".
+     * getCheckedRadioButtonId() devuelve el ID del RadioButton que está marcado.
+     */
+    private String getVelocidad() {
+        int marcado = speedGroup.getCheckedRadioButtonId();
+
+        if (marcado == R.id.speed2) {
+            return "2";
+        } else if (marcado == R.id.speed3) {
+            return "3";
+        } else {
+            return "1";   // speed1, o por si no hubiera ninguno marcado
+        }
+    }
+
+    /*
+     * Mueve el robot: envía primero la velocidad del selector y después la dirección.
+     * Así el robot se mueve aunque antes se hubiera parado con STOP (velocidad 0).
+     */
+    private void mover(String direccion, String descripcion) {
+        String velocidad = getVelocidad();
+
+        if (enviar(velocidad) && enviar(direccion)) {
+            enMovimiento = true;               // el robot está en marcha
+            ultimoMovimiento = descripcion;    // y se recuerda hacia dónde va
+            statusLabel.setText("Robot: " + descripcion + " (velocidad " + velocidad + ")");
+        }
+    }
+
+    // Mueve el robot hacia delante
+    public void forward() {
+        mover("w", "adelante");
+    }
+
+    // Mueve el robot hacia atrás
+    public void backward() {
+        mover("s", "atrás");
+    }
+
+    // Gira el robot hacia la izquierda
+    public void left() {
+        mover("a", "izquierda");
+    }
+
+    // Gira el robot hacia la derecha
+    public void right() {
+        mover("d", "derecha");
+    }
+
+    // Para el robot (velocidad 0)
+    // Para el robot (velocidad 0)
+    public void stop() {
+        if (enviar("0")) {
+            enMovimiento = false;              // el robot ya no se mueve
+            statusLabel.setText("Robot: parado");
+        }
+    }
+
+
+
+    // =================================================================================
+    //  PASO 7: DESCONECTARSE DEL ROBOT
+    // =================================================================================
+
+    /*
+     * Cierra la conexión con el robot. Lo llaman el botón DISCONNECT y onDestroy.
+     * Antes de cerrar, para el robot: si no, seguiría moviéndose sin que nadie pueda pararlo.
+     */
+    private void disconnect() {
+        // Si no hay conexión, no hay nada que cerrar
+        if (btSocket == null) {
+            statusLabel.setText("No hay ninguna conexión");
+            return;
+        }
+
+        // 1. Parar el robot (velocidad 0) mientras todavía estamos conectados
+        enviar("0");
+
+        // 2. Cerrar el socket. Al cerrarlo se cierran también inputStream y outputStream.
+        try {
+            btSocket.close();
+            Log.d(TAG, "Desconectado del robot");
+        } catch (IOException e) {
+            Log.e(TAG, "ERROR al desconectar", e);
+        }
+
+        // 3. Dejar todo como al principio
+        btSocket = null;
+        inputStream = null;
+        outputStream = null;
+        enMovimiento = false;
+
+        statusLabel.setText("Desconectado");
+    }
 
 
     // =================================================================================
@@ -540,6 +806,11 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+
+        // 0. Cerrar la conexión con el robot si la hay (también lo para)
+        if (btSocket != null) {
+            disconnect();
+        }
 
         // 1. Parar la búsqueda si sigue en marcha. La búsqueda la hace el sistema, no la app:
         //    si no se cancela, seguiría gastando batería después de cerrar.
