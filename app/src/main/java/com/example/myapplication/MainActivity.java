@@ -3,7 +3,7 @@ package com.example.myapplication;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.AlertDialog;
+import androidx.appcompat.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
@@ -54,15 +54,23 @@ import java.util.UUID;
  *         │                                          └─ vuelve a startDiscovery()
  *         └─ bluetooth.startDiscovery() → el sistema busca durante unos 12 segundos
  *
- *   4. discoveryResult.onReceive()  (lo llama Android con cada aviso de la búsqueda)
- *         "empieza" → "encontrado" (uno por dispositivo) → "termina"
+ *   4. discoveryResult.onReceive() → al terminar → 4 bis. mostrarListaDispositivos()
+ *   4 bis. mostrarListaDispositivos() → ventana → el usuario elige → 5. connect(device)
+ *   5. connect(device) → abre el socket y obtiene inputStream / outputStream
+ *   6. Cruceta → forward / backward / left / right → mover() → enviar(velocidad + dirección)
+ *      STOP → stop() → enviar("0")
+ *      Selector de velocidad → enviar(velocidad), solo si el robot está en marcha
+ *   7. DISCONNECT (y onDestroy) → disconnect() → para el robot y cierra el socket
  *
  *  Métodos que llama ANDROID (nunca se llaman a mano):
  *    onCreate, onDestroy, onRequestPermissionsResult, onReceive,
  *    las lambdas de los botones y la del enableBtLauncher.
+ *
  *  Métodos que llamamos NOSOTROS:
  *    comprobarBluetooth, mostrarNombreBluetooth, startDiscovery,
- *    hasDiscoveryPermission, requestDiscoveryPermission, setBluetoothActive.
+ *    hasDiscoveryPermission, requestDiscoveryPermission, setBluetoothActive,
+ *    mostrarListaDispositivos, conect, enviar, getVelocidad, mover, forward,
+ *    backward, left, right, stop, disconnect.
  * =====================================================================================
  */
 
@@ -101,6 +109,8 @@ public class MainActivity extends AppCompatActivity {
     Button backButton;
     Button leftButton;
     Button rightButton;
+    Button sideLeftButton;
+    Button sideRightButton;
     Button stopButton;
     Button connectButton;
     Button disconnectButton;
@@ -180,6 +190,8 @@ public class MainActivity extends AppCompatActivity {
         backButton       = findViewById(R.id.backButton);
         leftButton       = findViewById(R.id.leftButton);
         rightButton      = findViewById(R.id.rightButton);
+        sideLeftButton   = findViewById(R.id.sideLeftButton);
+        sideRightButton  = findViewById(R.id.sideRightButton);
         stopButton       = findViewById(R.id.stopButton);
         connectButton    = findViewById(R.id.connectButton);
         disconnectButton = findViewById(R.id.disconnectButton);
@@ -282,6 +294,16 @@ public class MainActivity extends AppCompatActivity {
         rightButton.setOnClickListener(v -> {
             Log.d(TAG, "rightButton pulsado");
             right();
+        });
+
+        sideLeftButton.setOnClickListener(v -> {
+            Log.d(TAG, "sideLeftButton pulsado");
+            sideLeft();
+        });
+
+        sideRightButton.setOnClickListener(v -> {
+            Log.d(TAG, "sideRightButton pulsado");
+            sideRight();
         });
 
         stopButton.setOnClickListener(v -> {
@@ -559,8 +581,8 @@ public class MainActivity extends AppCompatActivity {
     // =================================================================================
 
     /*
-     * Abre la conexión Bluetooth con el dispositivo recibido (el robot).
-     * Lo llamará el receptor discoveryResult cuando encuentre el robot (Paso 2 del capítulo 6).
+     * Abre la conexión Bluetooth con el dispositivo que el usuario ha elegido
+     * en la ventana de mostrarListaDispositivos().
      *
      * Al conectarse se obtienen dos "flujos":
      *   outputStream → para ENVIAR datos al robot
@@ -590,6 +612,13 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception e) {
             // No se ha podido conectar (robot apagado, fuera de alcance, ocupado...)
             Log.e(TAG, "ERROR: connect", e);
+
+            // Cerrar el socket a medio abrir y olvidarlo: no hay ninguna conexión
+            try {
+                if (btSocket != null) btSocket.close();
+            } catch (IOException ignored) { }
+            btSocket = null;
+
             statusLabel.setText("Error al conectar");
         }
     }
@@ -684,7 +713,12 @@ public class MainActivity extends AppCompatActivity {
         mover("d", "derecha");
     }
 
-    // Para el robot (velocidad 0)
+    // Mueve el robot de lado hacia la izquierda, sin girar
+    public void sideLeft() { mover("q", "lateral izquierda"); }
+
+    // Mueve el robot de lado hacia la derecha, sin girar
+    public void sideRight() { mover("e", "lateral derecha"); }
+
     // Para el robot (velocidad 0)
     public void stop() {
         if (enviar("0")) {
