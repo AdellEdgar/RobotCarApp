@@ -2,8 +2,6 @@
 
 App Android escrita en Java para la asignatura de **Redes y Móviles**. Permite controlar un robot Arduino por Bluetooth: busca los dispositivos cercanos, deja que el usuario elija a cuál conectarse y, una vez conectado, le envía órdenes de movimiento y de velocidad desde una cruceta de botones.
 
-El proyecto sigue los Capítulos 3 a 6 del tutorial del curso. Todo el código está en `MainActivity.java`, ordenado según el recorrido que sigue la app y comentado método a método.
-
 ---
 
 ## Índice
